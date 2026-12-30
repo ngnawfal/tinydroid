@@ -624,7 +624,7 @@ pub(crate) fn kernel(vm: &mut Vm, c: &mut Ctx, nr: u64, a: [u64; 6]) -> NRes {
 fn reach(nr: u64, a: &[u64; 6]) -> bool {
     if !matches!(nr, 63 | 64 | 67 | 68 | 206 | 207) || a[2] == 0 { return true; }
     let (p, e) = (a[1], a[1].wrapping_add(a[2].min(1 << 30) - 1));
-    if p < 4096 || e < p || e >> 47 != 0 { return false; }
+    if p < 4096 || e < p || e >> super::cpu::VA_BITS != 0 { return false; }
     // what comes from a pipe is put there by ourselves: memory that may only be read shows itself before that
     #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", unix)))]
     let into = matches!(nr, 63 | 67 | 207);

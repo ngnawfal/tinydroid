@@ -281,6 +281,6 @@ pub fn fault(r: &mut Regs, a: u64) -> bool {
 
 /// Can these four bytes be read?
 pub fn word(p: u64) -> Option<u32> {
-    if p & 3 != 0 || p.wrapping_sub(0x1000) >= (1 << 47) - 0x1000 { return None; }
+    if p & 3 != 0 || p.wrapping_sub(0x1000) >= super::cpu::VA_TOP - 0x1000 { return None; }
     catch(|| unsafe { (p as usize as *const u32).read_volatile() })
 }

@@ -75,9 +75,12 @@ impl Default for Cpu { fn default() -> Cpu { Cpu { x: [0; 32], sp: 0, pc: 0, v: 
 
 /// Lowest address a program may touch; anything below is a null pointer.
 const LOW: u64 = 0x1000;
+/// User virtual address width: 48-bit on aarch64 Linux (e.g. 0xfffe... mappings), 47-bit on x86-64.
+pub const VA_BITS: u32 = if cfg!(target_arch = "aarch64") { 48 } else { 47 };
+pub const VA_TOP: u64 = 1 << VA_BITS;
 /// End of the address space. In a web page that is the end of memory.
 #[cfg(not(target_arch = "wasm32"))]
-#[inline(always)] fn top() -> u64 { 1 << 47 }
+#[inline(always)] fn top() -> u64 { VA_TOP }
 #[cfg(target_arch = "wasm32")]
 #[inline(always)] fn top() -> u64 { (core::arch::wasm32::memory_size(0) as u64 * 65536) - 16 }
 impl Cpu {
@@ -96,9 +99,26 @@ impl Cpu {
     #[inline(always)] pub fn ld<T: Copy + Default>(&mut self, a: u64) -> T { let mut a = a; if a.wrapping_sub(LOW) >= top() - LOW { a = self.far(a); if a == 0 { return T::default(); } } let v = unsafe { (a as usize as *const T).read_volatile() }; std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst); v }
     #[cfg(target_arch = "x86_64")]
     #[inline(always)] pub fn st<T: Copy>(&mut self, a: u64, v: T) { let mut a = a; if a.wrapping_sub(LOW) >= top() - LOW { a = self.far(a); if a == 0 { return; } } unsafe { (a as usize as *mut T).write_volatile(v) } std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst); }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "aarch64", unix))]
+    #[inline(always)] pub fn ld<T: Copy + Default>(&mut self, a: u64) -> T {
+        let mut a = a;
+        if a.wrapping_sub(LOW) >= top() - LOW { a = self.far(a); if a == 0 { return T::default(); } }
+        let p = a as usize as *const T;
+        let v = unsafe { if (a as usize) & (core::mem::align_of::<T>() - 1) == 0 { p.read_volatile() } else { p.read_unaligned() } };
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        v
+    }
+    #[cfg(all(target_arch = "aarch64", unix))]
+    #[inline(always)] pub fn st<T: Copy>(&mut self, a: u64, v: T) {
+        let mut a = a;
+        if a.wrapping_sub(LOW) >= top() - LOW { a = self.far(a); if a == 0 { return; } }
+        let p = a as usize as *mut T;
+        unsafe { if (a as usize) & (core::mem::align_of::<T>() - 1) == 0 { p.write_volatile(v) } else { p.write_unaligned(v) } }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", unix))))]
     #[inline(always)] pub fn ld<T: Copy + Default>(&mut self, a: u64) -> T { if self.bad(a) { return T::default(); } unsafe { (a as usize as *const T).read_unaligned() } }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", unix))))]
     #[inline(always)] pub fn st<T: Copy>(&mut self, a: u64, v: T) { if self.bad(a) { return; } unsafe { (a as usize as *mut T).write_unaligned(v) } }
     pub fn cond(&self, c: u32) -> bool {
         let r = match c >> 1 { 0 => self.z, 1 => self.c, 2 => self.n, 3 => self.vf, 4 => self.c && !self.z, 5 => self.n == self.vf, 6 => self.n == self.vf && !self.z, _ => return true };
@@ -298,7 +318,7 @@ fn br(c: &mut Cpu, i: u32) {
 /// count the work of threads are for the long way.
 fn clock(c: &mut Cpu) -> bool {
     let (k, p) = (c.x[0], c.x[1]);
-    if p < 4096 || p & 7 != 0 || p >> 47 != 0 { return false; }
+    if p < 4096 || p & 7 != 0 || p >> VA_BITS != 0 { return false; }
     let ns = match (k, unsafe { (CLOCK, WALL) }) { (1 | 4 | 6 | 7, (Some(f), _)) => f(), (0 | 5, (_, Some(f))) => f(), _ => return false };
     c.st(p, [ns / 1_000_000_000, ns % 1_000_000_000]);
     if c.stop.is_none() { c.x[0] = 0; }
@@ -673,4 +693,40 @@ fn pair_v(c: &mut Cpu, i: u32) {
     if i >> 22 & 1 != 0 { let f = |c: &mut Cpu, a| match sz { 2 => [c.ld::<u32>(a) as u64, 0], 3 => [c.ld::<u64>(a), 0], _ => c.ld::<[u64; 2]>(a) }; c.v[t] = f(c, a); c.v[t2] = f(c, b); }
     else { let f = |c: &mut Cpu, a, t: usize| match sz { 2 => c.st(a, c.v[t][0] as u32), 3 => c.st(a, c.v[t][0]), _ => c.st(a, c.v[t]) }; f(c, a, t); f(c, b, t2); }
     if mode & 1 != 0 && c.stop.is_none() { c.wsp(n, base.wrapping_add(off)); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn va_range_and_tbi() {
+        let mut c = Cpu::default();
+        assert!(c.bad(0));
+        assert!(c.bad(LOW - 1));
+        assert!(!c.bad(LOW));
+        assert!(c.bad(VA_TOP));
+        c.stop = None;
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(VA_BITS, 48);
+            // Typical 48-bit Linux aarch64 mmap address (e.g. linker64 on 6.12 SBC kernel)
+            let high48 = 0xfffe_8de5_0bb0u64;
+            assert!(!c.bad(high48));
+            assert!(c.plain(high48));
+            assert_eq!(c.far(0xb400_0000_0000_0000 | high48), high48);
+            assert!(c.stop.is_none());
+        }
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", unix)))]
+        {
+            let mut slot = 0x1122_3344_5566_7788u64;
+            let raw = &mut slot as *mut u64 as u64;
+            let tagged = raw | (0xb4u64 << 56);
+            assert_eq!(c.ld::<u64>(tagged), 0x1122_3344_5566_7788);
+            assert!(c.stop.is_none());
+            c.st::<u64>(tagged, 0xdead_beef_cafe_babe);
+            assert!(c.stop.is_none());
+            assert_eq!(slot, 0xdead_beef_cafe_babe);
+        }
+    }
 }
