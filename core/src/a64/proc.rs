@@ -626,9 +626,16 @@ fn reach(nr: u64, a: &[u64; 6]) -> bool {
     let (p, e) = (a[1], a[1].wrapping_add(a[2].min(1 << 30) - 1));
     if p < 4096 || e < p || e >> 47 != 0 { return false; }
     // what comes from a pipe is put there by ourselves: memory that may only be read shows itself before that
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", unix)))]
     let into = matches!(nr, 63 | 67 | 207);
-    super::trap::catch(|| { #[cfg(target_arch = "x86_64")] if into { unsafe { std::arch::asm!("lock or byte ptr [{}], 0", in(reg) p as usize); } } let mut q = p; loop { unsafe { (q as usize as *const u8).read_volatile(); } if q >> 12 == e >> 12 { break; } q = (q | 4095) + 1; } }).is_some()
+    super::trap::catch(|| {
+        #[cfg(target_arch = "x86_64")]
+        if into { unsafe { std::arch::asm!("lock or byte ptr [{}], 0", in(reg) p as usize); } }
+        #[cfg(all(target_arch = "aarch64", unix))]
+        if into { unsafe { std::arch::asm!("1: ldxrb {v:w}, [{p}]", "stxrb {s:w}, {v:w}, [{p}]", "cbnz {s:w}, 1b", p = in(reg) p as usize, v = out(reg) _, s = out(reg) _, options(nostack)); } }
+        let mut q = p;
+        loop { unsafe { (q as usize as *const u8).read_volatile(); } if q >> 12 == e >> 12 { break; } q = (q | 4095) + 1; }
+    }).is_some()
 }
 /// Memory that may not be there, for reports.
 fn peek(a: u64) -> Option<[u8; 24]> { use std::io::{Read, Seek}; let mut b = [0; 24]; let mut f = std::fs::File::open("/proc/self/mem").ok()?; f.seek(std::io::SeekFrom::Start(a)).ok()?; f.read_exact(&mut b).ok()?; Some(b) }

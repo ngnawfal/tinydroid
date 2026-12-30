@@ -75,7 +75,72 @@ mod way {
     impl Drop for Stack { fn drop(&mut self) { unsafe { DeleteFiber(self.own); } } }
     unsafe extern "system" fn begin(_: *mut c_void) { super::begin() }
 }
-#[cfg(not(any(windows, all(unix, target_arch = "x86_64"))))]
+#[cfg(all(unix, target_arch = "aarch64"))]
+mod way {
+    use super::*;
+    std::arch::global_asm!(
+        ".globl tinydroid_swap", "tinydroid_swap:",
+        "sub sp, sp, #176",
+        "stp x19, x20, [sp, #0]",
+        "stp x21, x22, [sp, #16]",
+        "stp x23, x24, [sp, #32]",
+        "stp x25, x26, [sp, #48]",
+        "stp x27, x28, [sp, #64]",
+        "stp x29, x30, [sp, #80]",
+        "stp d8, d9, [sp, #96]",
+        "stp d10, d11, [sp, #112]",
+        "stp d12, d13, [sp, #128]",
+        "stp d14, d15, [sp, #144]",
+        "mrs x9, fpcr",
+        "str x9, [sp, #160]",
+        "mov x9, sp",
+        "str x9, [x0]",
+        "mov sp, x1",
+        "ldr x9, [sp, #160]",
+        "msr fpcr, x9",
+        "ldp d14, d15, [sp, #144]",
+        "ldp d12, d13, [sp, #128]",
+        "ldp d10, d11, [sp, #112]",
+        "ldp d8, d9, [sp, #96]",
+        "ldp x29, x30, [sp, #80]",
+        "ldp x27, x28, [sp, #64]",
+        "ldp x25, x26, [sp, #48]",
+        "ldp x23, x24, [sp, #32]",
+        "ldp x21, x22, [sp, #16]",
+        "ldp x19, x20, [sp, #0]",
+        "add sp, sp, #176",
+        "ret",
+    );
+    extern "C" {
+        fn tinydroid_swap(from: *mut usize, to: usize);
+        fn mmap(at: *mut c_void, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+        fn munmap(at: *mut c_void, n: usize) -> i32;
+        fn mprotect(at: *mut c_void, n: usize, prot: i32) -> i32;
+    }
+    pub struct Stack { at: *mut c_void, own: usize, back: usize }
+    impl Stack {
+        pub fn new() -> Option<Box<Stack>> {
+            let flags = 2 | if cfg!(target_os = "linux") { 0x20 | 0x4000 } else { 0x1000 };
+            let at = unsafe { mmap(std::ptr::null_mut(), ROOM, 3, flags, -1, 0) };
+            if at as isize == -1 { return None; }
+            unsafe { mprotect(at, 4096, 0); }
+            let mut s = Box::new(Stack { at, own: 0, back: 0 });
+            unsafe {
+                // 176-byte frame: x19..x30, d8..d15, fpcr; LR (x30) sits at byte offset 88 (word 11)
+                let p = (at as *mut u8).add(ROOM - 176) as *mut usize;
+                std::ptr::write_bytes(p, 0, 22);
+                *p.add(11) = begin as *const () as usize;
+                s.own = p as usize;
+            }
+            Some(s)
+        }
+        pub fn enter(&mut self) { unsafe { tinydroid_swap(&mut self.back, self.own); } }
+        pub fn leave(&mut self) { unsafe { tinydroid_swap(&mut self.own, self.back); } }
+    }
+    impl Drop for Stack { fn drop(&mut self) { unsafe { munmap(self.at, ROOM); } } }
+    extern "C" fn begin() -> ! { super::begin() }
+}
+#[cfg(not(any(windows, all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))))]
 mod way {
     pub struct Stack;
     impl Stack { pub fn new() -> Option<Box<Stack>> { None } pub fn enter(&mut self) {} pub fn leave(&mut self) {} }
@@ -116,7 +181,7 @@ pub fn inside() -> bool { unsafe { !NOW.is_null() } }
 /// Whoever called `run` or `more` goes on; this one does when it is called again.
 pub fn aside() { unsafe { if let Some(f) = NOW.as_mut() { f.s.leave(); } } }
 
-#[cfg(all(test, any(windows, all(unix, target_arch = "x86_64"))))]
+#[cfg(all(test, any(windows, all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))))]
 mod tests {
     use super::*;
     unsafe extern "C" fn count(p: *mut c_void) { let n = p as *mut f64; for _ in 0..3 { *n = (*n + 1.5) * 2.; aside(); } }

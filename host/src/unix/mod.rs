@@ -1,6 +1,9 @@
 //! What the host needs from Linux.
-#[cfg(target_arch = "x86_64")]
 pub mod browser;
+#[cfg(target_arch = "x86_64")]
+pub mod code;
+#[cfg(target_arch = "aarch64")]
+#[path = "code_a64.rs"]
 pub mod code;
 pub mod fs;
 pub mod gl;
@@ -49,7 +52,16 @@ pub fn java_code() -> Result<tinydroid_core::dj::Space, &'static str> { page::ca
 /// What the system says about the memory, for the log: nothing that is not known here
 pub fn parts() -> String { String::new() }
 /// KiB in memory, and what of it is pages of files
-pub fn resident() -> (u64, u64) { let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default(); let mut w = s.split(' ').skip(1).map(|v| v.parse::<u64>().unwrap_or(0) * 4); let (r, f) = (w.next().unwrap_or(0), w.next().unwrap_or(0)); (r, f.saturating_sub((tinydroid_core::a64::jit::held() + tinydroid_core::dj::held()) as u64 >> 10)) }
+pub fn resident() -> (u64, u64) {
+    let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    let mut w = s.split(' ').skip(1).map(|v| v.parse::<u64>().unwrap_or(0) * 4);
+    let (r, f) = (w.next().unwrap_or(0), w.next().unwrap_or(0));
+    #[cfg(target_arch = "x86_64")]
+    let dj = tinydroid_core::dj::held();
+    #[cfg(not(target_arch = "x86_64"))]
+    let dj = 0usize;
+    (r, f.saturating_sub((tinydroid_core::a64::jit::held() + dj) as u64 >> 10))
+}
 /// What the process has for itself, and pages of files; in KiB
 pub fn shown() -> (u64, u64) { let (r, f) = resident(); (r.saturating_sub(f), f) }
 /// What this computer is, for the statistics: its system, bytes of memory, how many threads its processors have, and whether they are ARM. A program for x86-64 that is translated there sees

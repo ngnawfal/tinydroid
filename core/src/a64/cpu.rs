@@ -147,12 +147,21 @@ impl Cpu {
                 None => { if self.fetch { self.fetch = false; self.pc += 4; } self.stop = Some(Stop::Fault(super::trap::address())); 1 }
             }
         };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "aarch64", unix))]
+        let used = {
+            extern "C" fn steps(c: u64, n: u64) -> u64 { unsafe { &mut *(c as *mut Cpu) }.steps((n >> 2) as u32, n as u32 & 3) as u64 }
+            self.fetch = false;
+            match super::trap::guard(steps, self as *mut Cpu as u64, (n as u64) << 2 | how as u64) {
+                Some(k) => k as u32,
+                None => { if self.fetch { self.fetch = false; self.pc += 4; } self.stop = Some(Stop::Fault(super::trap::address())); 1 }
+            }
+        };
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", unix))))]
         let used = self.steps(n, how);
         match self.stop.take() { None => (Stop::Budget, used), Some(s) => { if matches!(s, Stop::Undef(_) | Stop::Fault(_) | Stop::Brk(_)) { self.pc -= 4; } (s, used) } }
     }
     /// Can there be an instruction? Whoever jumps to nowhere gets a fault for the address he jumped to.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", unix)))]
     #[inline(never)]
     fn page(&mut self, pc: u64) -> bool {
         if pc & 3 != 0 || self.bad(pc) { self.stop = Some(Stop::Fault(pc)); self.pc = pc + 4; return false; }
@@ -163,12 +172,12 @@ impl Cpu {
     fn steps(&mut self, n: u32, how: u32) -> u32 {
         let t = table();
         let mut left = n;
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", unix)))]
         let mut page = 1;
         while left != 0 {
             left -= 1;
             let pc = self.pc;
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", unix)))]
             if pc >> 12 != page || pc & 3 != 0 { if !self.page(pc) { break; } page = pc >> 12; }
             let i = unsafe { *(pc as usize as *const u32) };
             self.pc = pc + 4;

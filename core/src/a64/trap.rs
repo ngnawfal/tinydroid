@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// Registers at the place of a fault, those for numbers in the order that the processor gives them.
 #[cfg(target_arch = "x86_64")]
 pub struct Regs { pub gp: [u64; 16], pub ip: u64, pub flags: u64, pub xmm: *const [u64; 2] }
+#[cfg(target_arch = "aarch64")]
+pub struct Regs { pub regs: [u64; 31], pub sp: u64, pub pc: u64, pub pstate: u64 }
 #[cfg(target_arch = "x86_64")]
 use super::jit::{me, HANDS};
 #[cfg(not(target_arch = "x86_64"))]
@@ -34,10 +36,48 @@ static AT: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 static LAND: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 pub fn address() -> u64 { AT[mine()].load(Relaxed) }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const FELL: u64 = 0x6661_6c6c_656e_2121;
 #[cfg(target_arch = "x86_64")]
 extern "sysv64" { fn tinydroid_guard(f: extern "sysv64" fn(u64, u64) -> u64, a: u64, b: u64, save: *const AtomicU64) -> u64; fn tinydroid_guard1(f: extern "C" fn(u64) -> u64, a: u64, b: u64, save: *const AtomicU64) -> u64; fn tinydroid_land(); }
+#[cfg(all(target_arch = "aarch64", unix))]
+extern "C" { fn tinydroid_guard(f: extern "C" fn(u64, u64) -> u64, a: u64, b: u64, save: *const AtomicU64) -> u64; fn tinydroid_guard1(f: extern "C" fn(u64) -> u64, a: u64, b: u64, save: *const AtomicU64) -> u64; fn tinydroid_land(); }
+#[cfg(all(target_arch = "aarch64", unix))]
+core::arch::global_asm!(
+    ".globl tinydroid_guard", "tinydroid_guard:",
+    "sub sp, sp, #160",
+    "stp x19, x20, [sp, #0]",
+    "stp x21, x22, [sp, #16]",
+    "stp x23, x24, [sp, #32]",
+    "stp x25, x26, [sp, #48]",
+    "stp x27, x28, [sp, #64]",
+    "stp x29, x30, [sp, #80]",
+    "stp d8, d9, [sp, #96]",
+    "stp d10, d11, [sp, #112]",
+    "stp d12, d13, [sp, #128]",
+    "stp d14, d15, [sp, #144]",
+    "mov x9, sp",
+    "str x9, [x3]",
+    "mov x9, x0",
+    "mov x0, x1",
+    "mov x1, x2",
+    "blr x9",
+    ".globl tinydroid_land", "tinydroid_land:",
+    "ldp d14, d15, [sp, #144]",
+    "ldp d12, d13, [sp, #128]",
+    "ldp d10, d11, [sp, #112]",
+    "ldp d8, d9, [sp, #96]",
+    "ldp x29, x30, [sp, #80]",
+    "ldp x27, x28, [sp, #64]",
+    "ldp x25, x26, [sp, #48]",
+    "ldp x23, x24, [sp, #32]",
+    "ldp x21, x22, [sp, #16]",
+    "ldp x19, x20, [sp, #0]",
+    "add sp, sp, #160",
+    "ret",
+    ".globl tinydroid_guard1", "tinydroid_guard1:",
+    "b tinydroid_guard",
+);
 // Windows asks the frames on a stack one after the other, the innermost first. Whoever runs inside of a guard, the driver of a graphics card, say, has had his chance
 // to help himself when it comes to this one (`tinydroid_fell` in the host's win/code.rs). For that it has to know what lies on the stack here.
 #[cfg(all(target_arch = "x86_64", windows))]
@@ -77,6 +117,14 @@ core::arch::global_asm!(
 /// f(a, b), or None if that touched memory that is not there: then `address` says which.
 #[cfg(target_arch = "x86_64")]
 pub fn guard(f: extern "sysv64" fn(u64, u64) -> u64, a: u64, b: u64) -> Option<u64> {
+    let land = &LAND[mine()];
+    let old = land.load(Relaxed);
+    let r = unsafe { tinydroid_guard(f, a, b, land) };
+    land.store(old, Relaxed);
+    if r == FELL { None } else { Some(r) }
+}
+#[cfg(all(target_arch = "aarch64", unix))]
+pub fn guard(f: extern "C" fn(u64, u64) -> u64, a: u64, b: u64) -> Option<u64> {
     let land = &LAND[mine()];
     let old = land.load(Relaxed);
     let r = unsafe { tinydroid_guard(f, a, b, land) };
@@ -168,10 +216,39 @@ pub fn method(f: NativeFn, vm: &mut Vm, a: A) -> Option<NRes> {
     land.store(old, Relaxed);
     match r { 0 => Some(Ok(d.4)), 1 => Some(Err(d.5.take().unwrap())), _ => { h.store(n, Relaxed); None } }
 }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(target_arch = "aarch64", unix))]
+pub fn catch<T>(f: impl FnOnce() -> T) -> Option<T> {
+    #[repr(C)]
+    struct D<F, T>(Option<F>, Option<T>, usize);
+    #[inline(never)]
+    fn call<T, F: FnOnce() -> T>(f: F, k: usize) -> Option<T> { held(k, f) }
+    extern "C" fn go<T, F: FnOnce() -> T>(d: u64, _: u64) -> u64 { let d = unsafe { &mut *(d as *mut D<F, T>) }; let f = d.0.take().unwrap(); d.1 = call(f, d.2); 0 }
+    let k = mine();
+    let mut d = D(Some(f), None, k);
+    fn of<T, F: FnOnce() -> T>(_: &D<F, T>) -> extern "C" fn(u64, u64) -> u64 { go::<T, F> }
+    let old = HELD[k].load(Relaxed);
+    let r = guard(of(&d), &mut d as *mut _ as u64, 0);
+    HELD[k].store(old, Relaxed);
+    r?;
+    d.1
+}
+#[cfg(all(target_arch = "aarch64", unix))]
+#[inline(always)]
+pub fn method(f: NativeFn, vm: &mut Vm, a: A) -> Option<NRes> {
+    struct D(NativeFn, *mut Vm, A, usize, u64, Option<Trap>);
+    extern "C" fn go(d: u64) -> u64 { let d = unsafe { &mut *(d as *mut D) }; match held(d.3, || (d.0)(unsafe { &mut *d.1 }, d.2)) { Some(Ok(v)) => { d.4 = v; 0 } Some(Err(e)) => { d.5 = Some(e); 1 } None => FELL } }
+    let k = mine();
+    let mut d = D(f, vm, a, k, 0, None);
+    let (land, h) = (&LAND[k], &HELD[k]);
+    let (old, n) = (land.load(Relaxed), h.load(Relaxed));
+    let r = unsafe { tinydroid_guard1(go, &mut d as *mut D as u64, 0, land) };
+    land.store(old, Relaxed);
+    match r { 0 => Some(Ok(d.4)), 1 => Some(Err(d.5.take().unwrap())), _ => { h.store(n, Relaxed); None } }
+}
+#[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", unix))))]
 #[inline(always)]
 pub fn method(f: NativeFn, vm: &mut Vm, a: A) -> Option<NRes> { Some(f(vm, a)) }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", unix))))]
 pub fn catch<T>(f: impl FnOnce() -> T) -> Option<T> { Some(f()) }
 
 /// Nobody could help with a fault at `a`. True if the registers now lead to where somebody waits for it.
@@ -187,6 +264,18 @@ pub fn fault(r: &mut Regs, a: u64) -> bool {
     r.gp[0] = FELL;
     r.ip = tinydroid_land as usize as u64;
     r.flags &= !0x400;
+    true
+}
+#[cfg(all(target_arch = "aarch64", unix))]
+pub fn fault(r: &mut Regs, a: u64) -> bool {
+    let me = mine();
+    let l = LAND[me].load(Relaxed);
+    // another thread has another stack
+    if l == 0 || l.wrapping_sub(r.sp) > 64 << 20 { return false; }
+    AT[me].store(a, Relaxed);
+    r.sp = l;
+    r.regs[0] = FELL;
+    r.pc = tinydroid_land as *const () as usize as u64;
     true
 }
 

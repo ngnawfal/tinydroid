@@ -176,7 +176,9 @@ unsafe fn fell(a: usize, ctx: *mut libc::c_void) {
     extern "C" { fn backtrace(b: *mut *mut c_void, n: c_int) -> c_int; fn backtrace_symbols_fd(b: *const *mut c_void, n: c_int, f: c_int); }
     #[cfg(target_arch = "x86_64")]
     let ip = (*(ctx as *const libc::ucontext_t)).uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let ip = (*(ctx as *const libc::ucontext_t)).uc_mcontext.pc as usize;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let ip = { let _ = ctx; 0usize };
     let mut l = [0u8; 80];
     let mut n = 0;
@@ -200,7 +202,7 @@ extern "C" fn segv(_: i32, i: *mut libc::siginfo_t, _ctx: *mut libc::c_void) {
         // ghost.rs needs the lock of the device to find out, so it is asked last
         if fault(a) || tinydroid_core::ghost::fault(a) || tinydroid_core::ghost::there(a) { return; }
         // code of an app that touched what is not there
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if super::code::resume(_ctx, a) { return; }
         // not ours: whoever was asked before gets the next try. Whoever has to find out why wants to know where it was
         fell(a, _ctx);
