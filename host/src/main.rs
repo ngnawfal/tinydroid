@@ -200,6 +200,10 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --sim CC         a SIM card from this country, e.g. id or my, to try apps with (default: no card)
   --adb [PORT]     let adb of this computer connect to port 5555 or another one; --no-adb: do not
   --budget MB      give file pages back and pack unused memory above this (default 50)
+  --ram MB         RAM reported to apps via ActivityManager/Runtime (default 512)
+  --device NAME    consistent device identity profile (e.g. pixel4)
+  --props FILE     load KEY=VALUE system properties (also auto-loads <data>/data/system/device.prop)
+  --prop KEY=VAL   override a system property (ro.*, persist.*, debug.*, ...)
   --no-pack        never pack memory
   --no-jit         never translate native code of apps, only interpret it (as TINYDROID_JIT=0 does)
   --safe-writes    caches of apps on the disk instead of in memory, and data goes to the disk when an app asks for it
@@ -214,7 +218,7 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --script \"...\"  headless: wait ms; tap x y; swipe x y x y ms; key n; text s; rotate 0|1; shot f.png; mem.
                    What touches or reads an app (tap, swipe, key, text ...) works for apps under development (android:debuggable)
   --log 2..7       least important message to print";
-struct Opt { link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<(u32, u32)>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
+struct Opt { link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<(u32, u32)>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool, device: Option<String>, props_file: Option<String> }
 /// The kinds of --trace, by name
 fn traces(v: &str) -> u32 { v.split(',').map(|t| match t { "class" => T_CLASS, "call" => T_CALL, "exc" => T_EXC, "native" => T_NATIVE, "gc" => T_GC, "thread" => T_THREAD, "jni" => T_JNI, "svc" => T_SVC, "step" => T_STEP, "slow" => T_SLOW, _ => 0 }).fold(0, |x, y| x | y) }
 fn main() {
@@ -226,7 +230,7 @@ fn main() {
     if std::env::var("TINYDROID_HEAP").is_ok() { prof::begin(); }
     #[cfg(feature = "trace")]
     if std::env::var_os("TINYDROID_USED").is_some() { tinydroid_core::dex::used::ON.store(true, std::sync::atomic::Ordering::Relaxed); }
-    let mut o = Opt { link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
+    let mut o = Opt { link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false, device: None, props_file: None };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let mut raw: Vec<String> = vec![];
@@ -276,14 +280,16 @@ fn main() {
             "--locale" => o.speaks = Some(v),
             "--sim" => o.cfg.sim = if v == "none" { String::new() } else { v.to_lowercase() },
             "--budget" => o.cfg.budget_mb = v.parse().unwrap(),
+            "--ram" => o.cfg.ram_mb = v.parse().unwrap(),
+            "--device" => o.device = Some(v),
+            "--props" => o.props_file = Some(v),
             "--app" => o.apps.push(v),
             "--open" => o.open = Some(v),
             // it comes from outside: whatever stands behind it is a part of it and no option
             "--link" => { o.link = Some(a[i - 1..].join(" ")); break; }
             "--age" => o.age = v.parse().unwrap(),
             "--net" => { o.cfg.net = true; i -= 1; }
-            // (what an app under development or a test asks for; what the device says about itself is not to be chosen)
-            "--prop" => { let (k, x) = v.split_once('=').unwrap_or((&v, "")); if !k.starts_with("debug.") && !k.starts_with("log.") { eprintln!("--prop sets debug.* and log.*, and nothing else"); std::process::exit(2); } o.cfg.props.push((k.into(), x.into())); }
+            "--prop" => { let (k, x) = v.split_once('=').unwrap_or((&v, "")); o.cfg.props.push((k.into(), x.into())); }
             "--serve" => o.serve = Some(v.parse().unwrap()),
             "--fds" => o.fds = Some(v),
             "--proxy" => o.proxy = Some(v),
@@ -415,6 +421,45 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     link::begin(&o.data, o.age != 0. || o.link.is_some());
     let _ = std::fs::create_dir_all(format!("{}/data/cache", o.data));
     o.cfg.cache = "/data/cache".into();
+    // Device identity profile (--device pixel4, <data>/data/system/device.prop, --props FILE)
+    let mut prof_props: Vec<(String, String)> = vec![];
+    if let Some(d) = &o.device {
+        if d.eq_ignore_ascii_case("pixel4") {
+            let sf = format!("{}/data/system/device.serial", o.data);
+            let serial = disk::text(&sf).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                let mut r = [0u8; 6]; os::random(&mut r);
+                let s = format!("9B{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}", r[0], r[1], r[2], r[3], r[4], r[5]);
+                let _ = std::fs::create_dir_all(format!("{}/data/system", o.data));
+                let _ = std::fs::write(&sf, &s);
+                s
+            });
+            for (k, v) in [
+                ("ro.product.brand", "google"), ("ro.product.manufacturer", "Google"), ("ro.product.model", "Pixel 4"),
+                ("ro.product.name", "flame"), ("ro.product.device", "flame"), ("ro.product.board", "flame"),
+                ("ro.board.platform", "msmnile"), ("ro.hardware", "flame"), ("ro.bootloader", "c2f2-0.3-7500557"),
+                ("ro.build.id", "RQ3A.211001.001"), ("ro.build.display.id", "RQ3A.211001.001"),
+                ("ro.build.version.incremental", "7641976"), ("ro.build.version.security_patch", "2021-10-05"),
+                ("ro.build.user", "android-build"), ("ro.build.host", "abfarm-release-rbe-64-00024"),
+                ("ro.build.date.utc", "1630612156"),
+                ("ro.build.fingerprint", "google/flame/flame:11/RQ3A.211001.001/7641976:user/release-keys"),
+                ("ro.build.product", "flame"), ("ro.product.first_api_level", "29"),
+                ("ro.serialno", serial.as_str()), ("ro.boot.serialno", serial.as_str()),
+                ("ro.boot.verifiedbootstate", "green"), ("ro.boot.flash.locked", "1"),
+                ("ro.boot.vbmeta.device_state", "locked"), ("ro.config.low_ram", "false"),
+                ("gsm.sim.operator.alpha", "Telkomsel"), ("gsm.operator.alpha", "Telkomsel"),
+            ] { prof_props.push((k.into(), v.into())); }
+        } else {
+            eprintln!("unknown --device profile: {d} (supported: pixel4)");
+        }
+    }
+    for pf in [Some(format!("{}/data/system/device.prop", o.data)), o.props_file.clone()].into_iter().flatten() {
+        if let Ok(s) = disk::text(&pf) {
+            for l in s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                if let Some((k, v)) = l.split_once('=') { prof_props.push((k.trim().into(), v.trim().into())); }
+            }
+        }
+    }
+    if !prof_props.is_empty() { prof_props.extend(std::mem::take(&mut o.cfg.props)); o.cfg.props = prof_props; }
     // what was set with setprop: after a change of apps all of it, after a new start what begins with "persist."
     let set = format!("{}{}", o.data, tinydroid_core::fw::os::KEPT);
     if let Ok(s) = disk::text(&set) {

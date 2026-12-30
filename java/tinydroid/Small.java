@@ -67,6 +67,7 @@ final class Small {
     public abstract static class Serial extends IDeviceIdentifiersPolicyService.Stub {
         public String getSerial() { return getSerialForPackage(Pm.get().app.packageName, null); }
         public String getSerialForPackage(String pkg, String feature) {
+            if (Pm.get().isPriv(pkg)) return android.os.SystemProperties.get("ro.serialno", Build.UNKNOWN);
             if (Pm.get().app.applicationInfo.targetSdkVersion < Build.VERSION_CODES.Q && Pm.get().perm("android.permission.READ_PHONE_STATE", pkg) == 0) return Build.UNKNOWN;
             throw new SecurityException("getSerial: The user " + Binder.getCallingUid() + " does not meet the requirements to access device identifiers.");
         }

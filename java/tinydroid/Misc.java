@@ -283,6 +283,7 @@ public final class Misc {
         public PermissionInfo getPermissionInfo(String n, String pkg, int f) {
             // of the app itself; of the platform, with its name for people. One that nobody has made is not there: that is how apps find out whether another app is installed
             PermissionInfo x = Pm.permission(Pm.get().app, n);
+            if (x == null) for (PackageParser.Package p : Pm.get().privPackages()) { x = Pm.permission(p, n); if (x != null) break; }
             if (x == null && n.startsWith("android.permission.")) x = Pm.permission(Pm.get().pkg("android"), n);
             if (x == null) return null;
             x = new PermissionInfo(x);

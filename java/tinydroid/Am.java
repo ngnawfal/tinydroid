@@ -92,8 +92,10 @@ public abstract class Am extends IActivityManager.Stub {
         // since Android 8 a message for everybody reaches only those who listen at the moment, unless it needs a permission that only related apps have
         boolean all = c == null || i.getComponent() != null || i.getPackage() != null || (i.getFlags() & Intent.FLAG_RECEIVER_INCLUDE_BACKGROUND) != 0 || Pm.get().app.applicationInfo.targetSdkVersion < 26 || related(perms);
         if (Pm.get().app != null && all && (i.getFlags() & Intent.FLAG_RECEIVER_REGISTERED_ONLY) == 0) for (ResolveInfo r : Pm.get().receivers(i, type, 0)) {
+            boolean foreign = !r.activityInfo.packageName.equals(Pm.get().app.packageName);
             // those of other processes would be woken for news from the system; what the app sends to one of them arrives
-            if (i.getComponent() == null && !Pm.main(r.activityInfo.processName)) continue;
+            if (!foreign && i.getComponent() == null && !Pm.main(r.activityInfo.processName)) continue;
+            if (foreign && i.getComponent() == null && !r.activityInfo.packageName.equals(i.getPackage())) continue;
             if (c != null && !holds(r.activityInfo.permission)) { Log.w("BroadcastQueue", "Permission Denial: broadcasting " + i + " requires " + r.activityInfo.permission + " due to receiver " + r.activityInfo.name); continue; }
             named.add(r);
         }
@@ -115,7 +117,7 @@ public abstract class Am extends IActivityManager.Stub {
         } catch (RemoteException e) { Log.w("tinydroid", "broadcast", e); }
         return 0;
     }
-    private static boolean holds(String perm) { return perm == null || Pm.get().perm(perm, Pm.get().app.packageName) == 0; }
+    private static boolean holds(String perm) { return perm == null || Pm.get().perm(perm, Realm.currentPackage()) == 0; }
     private static boolean related(String[] perms) {
         if (perms == null || perms.length == 0) return false;
         for (String p : perms) { PermissionInfo x = Pm.permission(Pm.get().app, p); if (x == null || (x.protectionLevel & PermissionInfo.PROTECTION_MASK_BASE) != PermissionInfo.PROTECTION_SIGNATURE) return false; }
@@ -123,6 +125,12 @@ public abstract class Am extends IActivityManager.Stub {
     }
     private void give(ResolveInfo r, Intent i, int code, String data, Bundle ex, boolean turns) throws RemoteException {
         Intent j = Realm.copy(i); j.setComponent(new ComponentName(r.activityInfo.packageName, r.activityInfo.name));
+        if (!r.activityInfo.packageName.equals(Pm.get().app.packageName)) {
+            String proc = r.activityInfo.processName != null ? r.activityInfo.processName : r.activityInfo.packageName;
+            Realm rm = Realm.of(r.activityInfo.packageName, proc);
+            if (rm != null && rm.app != null) rm.app.scheduleReceiver(j, r.activityInfo, compat(), code, data, ex, turns, 0, PROC_TOP);
+            return;
+        }
         Boot.beside(r.activityInfo.applicationInfo);
         app.scheduleReceiver(j, r.activityInfo, compat(), code, data, ex, turns, 0, PROC_TOP);
     }
@@ -198,7 +206,9 @@ public abstract class Am extends IActivityManager.Stub {
         v = idle.remove(n);
         if (v == null) { v = new Svc(); v.info = s; v.n = n; }
         svcs.put(n, v);
-        v.in = Pm.get().apart(s) ? Realm.of(s.processName) : null;
+        boolean foreign = !s.packageName.equals(Pm.get().app.packageName);
+        v.in = foreign ? Realm.of(s.packageName, s.processName != null ? s.processName : s.packageName) : Pm.get().apart(s) ? Realm.of(s.processName) : null;
+        if (foreign && (v.in == null || v.in.app == null)) { svcs.remove(n); return null; }
         if (v.in == null) Boot.beside(s.applicationInfo);
         v.at().scheduleCreateService(v, s, compat(), PROC_TOP);
         for (Bind b : v.binds) ask(v, b, false);
@@ -215,9 +225,11 @@ public abstract class Am extends IActivityManager.Stub {
             ServiceInfo x = find(i, type);
             if (x == null) return null;
             ComponentName n = new ComponentName(x.packageName, x.name);
-            synchronized (svcs) { if (!Pm.main(x.processName) && !svcs.containsKey(n)) { Log.i("tinydroid", "service of a second process not started: " + n.flattenToShortString() + " in " + x.processName); put.put(n, new Intent(i)); return n; } }
+            boolean foreign = !x.packageName.equals(Pm.get().app.packageName);
+            synchronized (svcs) { if (!foreign && !Pm.main(x.processName) && !svcs.containsKey(n)) { Log.i("tinydroid", "service of a second process not started: " + n.flattenToShortString() + " in " + x.processName); put.put(n, new Intent(i)); return n; } }
             synchronized (svcs) {
                 Svc s = svc(x);
+                if (s == null) return null;
                 s.started = true;
                 ArrayList<ServiceStartArgs> a = new ArrayList<>();
                 a.add(new ServiceStartArgs(false, ++s.id, 0, Realm.copy(i)));
@@ -272,7 +284,7 @@ public abstract class Am extends IActivityManager.Stub {
             Intent was = put.remove(n);
             if (was != null && s == null && (flags & Context.BIND_AUTO_CREATE) == 0) { svc(x); startService(c, was, type, false, pkg, null, user); s = svcs.get(n); }
             if (s == null && (flags & Context.BIND_AUTO_CREATE) == 0) { s = idle.get(n); if (s == null) { s = new Svc(); s.info = x; s.n = n; idle.put(n, s); } }
-            if (s == null) { s = svc(x); if (s.in == null && !Pm.main(x.processName)) Log.i("tinydroid", "service of a second process runs in this one: " + n.flattenToShortString() + " in " + x.processName); }
+            if (s == null) { s = svc(x); if (s == null) return 0; if (s.in == null && !Pm.main(x.processName)) Log.i("tinydroid", "service of a second process runs in this one: " + n.flattenToShortString() + " in " + x.processName); }
             b = s.bind(i);
             Conn k = new Conn(); k.c = conn; k.flags = flags;
             b.conns.add(k);
@@ -310,6 +322,7 @@ public abstract class Am extends IActivityManager.Stub {
     /** A process of services has ended. Those who are bound hear that from what they have of it; what they still want begins again after a while. */
     void gone(Realm r) {
         boolean talked = false;
+        synchronized (published) { published.values().removeIf(h -> h.info != null && r.pkg.equals(h.info.packageName)); }
         synchronized (recs) { recs.removeIf(k -> k.in == r.n); }
         synchronized (svcs) {
             for (Svc s : new ArrayList<>(svcs.values())) if (s.in == r) {
@@ -332,6 +345,18 @@ public abstract class Am extends IActivityManager.Stub {
     }
 
     // ---- providers ----
+    /** Content providers published by foreign realms (e.g. /system/priv-app GSF/GmsCore). */
+    final HashMap<String, ContentProviderHolder> published = new HashMap<>();
+    public void publishContentProviders(IApplicationThread caller, List<ContentProviderHolder> providers) {
+        if (providers == null) return;
+        synchronized (published) {
+            for (ContentProviderHolder h : providers) {
+                if (h == null || h.info == null || h.info.authority == null || h.provider == null) continue;
+                for (String a : h.info.authority.split(";")) if (!a.isEmpty()) published.put(a, h);
+            }
+            published.notifyAll();
+        }
+    }
     public ContentProviderHolder getContentProvider(IApplicationThread c, String pkg, String auth, int user, boolean stable) {
         if ("settings".equals(auth)) {
             ProviderInfo p = new ProviderInfo(); p.authority = auth; p.name = "Settings"; p.packageName = "android"; p.applicationInfo = new ApplicationInfo(); p.applicationInfo.packageName = "android"; p.applicationInfo.uid = 1000;
@@ -341,6 +366,30 @@ public abstract class Am extends IActivityManager.Stub {
         }
         ProviderInfo p = Pm.get().resolveContentProvider(auth, 0x80, 0);
         if (p == null) return null;
+        if (!Store.ours(p.name) && Pm.get().app != null && !p.packageName.equals(Pm.get().app.packageName)) {
+            ContentProviderHolder pub;
+            synchronized (published) { pub = published.get(auth); }
+            if (pub == null) {
+                String proc = p.processName != null ? p.processName : p.packageName;
+                Realm rm = Realm.of(p.packageName, proc);
+                if (rm != null) {
+                    long end = SystemClock.uptimeMillis() + 5000;
+                    synchronized (published) {
+                        while ((pub = published.get(auth)) == null && SystemClock.uptimeMillis() < end) {
+                            try { published.wait(200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
+                        }
+                    }
+                }
+            }
+            if (pub != null && pub.provider != null) {
+                ContentProviderHolder h = new ContentProviderHolder(p);
+                IBinder raw = pub.provider.asBinder();
+                IBinder seen = Realm.see(raw);
+                h.provider = seen == raw ? pub.provider : ContentProviderNative.asInterface(seen);
+                h.noReleaseNeeded = true;
+                return h;
+            }
+        }
         ContentProviderHolder h = new ContentProviderHolder(p);
         if (Store.ours(p.name)) h.provider = Store.provider(auth);
         h.noReleaseNeeded = true;

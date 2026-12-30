@@ -120,6 +120,8 @@ public abstract class Installer extends IPackageInstaller.Stub {
         Apps.App a = Apps.find(s.pkg);
         if (a != null && Apps.other(f.getPath(), a)) { fail(s, PackageInstaller.STATUS_FAILURE_CONFLICT, -7, "INSTALL_FAILED_UPDATE_INCOMPATIBLE: Package " + s.pkg + " signatures do not match previously installed version; ignoring!"); return; }
         if (a != null && p.mVersionCode < a.code && (s.p.installFlags & (PackageManager.INSTALL_REQUEST_DOWNGRADE | PackageManager.INSTALL_ALLOW_DOWNGRADE)) == 0) { fail(s, PackageInstaller.STATUS_FAILURE_INVALID, -25, "INSTALL_FAILED_VERSION_DOWNGRADE"); return; }
+        // Privileged stores (e.g. Phonesky / Play Store) with INSTALL_PACKAGES install silently without user dialog
+        if (Pm.get().isPriv(s.owner) && Pm.get().perm("android.permission.INSTALL_PACKAGES", s.owner) == 0) { setPermissionsResult(s.id, true); return; }
         tell(s.to, s.id, s.pkg, PackageInstaller.STATUS_PENDING_USER_ACTION, 0, "", new Intent(PackageInstaller.ACTION_CONFIRM_INSTALL).putExtra(PackageInstaller.EXTRA_SESSION_ID, s.id));
     }
     /** Parts of the app that is there stay, unless this folder brings them anew. */
@@ -152,6 +154,7 @@ public abstract class Installer extends IPackageInstaller.Stub {
         String n = v.getPackageName();
         if (Apps.find(n) == null) { tell(to, 0, n, PackageInstaller.STATUS_FAILURE, -1, "DELETE_FAILED_INTERNAL_ERROR", null); return; }
         leaving.put(n, to);
+        if (Pm.get().isPriv(caller) && Pm.get().perm("android.permission.DELETE_PACKAGES", caller) == 0) { gone(n, true); return; }
         tell(to, 0, n, PackageInstaller.STATUS_PENDING_USER_ACTION, 0, "", new Intent(Intent.ACTION_UNINSTALL_PACKAGE, android.net.Uri.fromParts("package", n, null)));
     }
     /** The user has been asked whether this app should go. */

@@ -36,9 +36,9 @@ final class Realm {
     /** By number. The first one is the app itself; as long as nobody needs another one there is none. */
     private static final ArrayList<Realm> all = new ArrayList<>();
     /** The one that is about to begin: null again if nothing came of it */
-    private static String next;
+    private static String next, nextPkg;
     final int n, pid;
-    final String name;
+    final String name, pkg;
     IApplicationThread app;
     private volatile boolean over;
     private boolean ready;
@@ -48,7 +48,7 @@ final class Realm {
     private int hands;
     private final ThreadPoolExecutor pool = new ThreadPoolExecutor(0, Integer.MAX_VALUE, 10, TimeUnit.SECONDS, new SynchronousQueue<>(), this::hand);
 
-    private Realm(int n, String name) { this.n = n; this.name = name; pid = pid(n); }
+    private Realm(int n, String name, String pkg) { this.n = n; this.name = name; this.pkg = pkg; pid = pid(n); }
 
     /** The current thread is the main thread of a new one. The answer is its number. */
     private static native int begin(String name);
@@ -64,16 +64,29 @@ final class Realm {
     /** It is over: what its native code had goes. False: somebody is still in its code */
     private static native boolean clean(int n);
 
-    /** The one for a process of this name, which has begun, but may not have made its Application yet. Null: it fell on the way */
-    static Realm of(String name) {
+    /** Package name of the Realm the current thread is executing in. */
+    static String currentPackage() {
+        int cur = now();
+        if (cur == 0) return Pm.get().app == null ? "android" : Pm.get().app.packageName;
+        synchronized (all) { Realm r = cur < all.size() ? all.get(cur) : null; return r != null ? r.pkg : Pm.get().app.packageName; }
+    }
+    /** The one for a process of the foreground app. */
+    static Realm of(String name) { return of(Pm.get().app.packageName, name); }
+    /** The one for a process of package `pkgName`, which has begun, but may not have made its Application yet. Null: it fell on the way */
+    static Realm of(String pkgName, String name) {
+        if (name == null || name.isEmpty()) name = pkgName;
         synchronized (all) {
-            if (all.isEmpty()) { Realm a = new Realm(0, Pm.get().app.applicationInfo.processName); a.app = Am.get().app; a.loader = classes(); all.add(a); }
+            if (all.isEmpty()) { Realm a = new Realm(0, Pm.get().app.applicationInfo.processName, Pm.get().app.packageName); a.app = Am.get().app; a.loader = classes(); all.add(a); }
             Realm r = find(name);
             if (r != null) return r;
-            next = name;
-            new Thread(() -> run(name), name.substring(name.indexOf(':') + 1)).start();
             boolean cut = false;
-            while ((r = find(name)) == null && next != null) try { all.wait(); } catch (InterruptedException e) { cut = true; }
+            while (next != null) try { all.wait(); } catch (InterruptedException e) { cut = true; }
+            r = find(name);
+            if (r != null) { if (cut) Thread.currentThread().interrupt(); return r; }
+            next = name; nextPkg = pkgName;
+            String proc = name;
+            new Thread(() -> run(proc), proc.substring(proc.indexOf(':') + 1)).start();
+            while ((r = find(proc)) == null && next != null) try { all.wait(); } catch (InterruptedException e) { cut = true; }
             if (cut) Thread.currentThread().interrupt();
             return r;
         }
@@ -101,10 +114,11 @@ final class Realm {
     }
     /** It has said that it is there, and hears what it is there for. */
     static void attached(IApplicationThread t, int n) throws RemoteException {
-        String name = next;
-        Realm r = new Realm(n, name);
+        String name, pkgName;
+        synchronized (all) { name = next; pkgName = nextPkg != null ? nextPkg : Pm.get().app.packageName; }
+        Realm r = new Realm(n, name, pkgName);
         Pm pm = Pm.get();
-        ApplicationInfo i = pm.getApplicationInfo(pm.app.packageName, 0x400 | 0x80, 0);
+        ApplicationInfo i = pm.getApplicationInfo(pkgName, 0x400 | 0x80, 0);
         r.app = t;
         r.apk = ActivityThread.currentActivityThread().getPackageInfoNoCheck(i, Am.compat());
         // classes of its own: the platform would give it those that are there
@@ -137,10 +151,12 @@ final class Realm {
         }
         Bundle core = new Bundle();
         core.putString("time_12_24", Boot.hours());
-        t.bindApplication(name, i, ProviderInfoList.fromList(new ArrayList<>()), null, null, null, null, null, 0, false, false, false, false, new Configuration(Boot.config()), null, null, core, "unknown", null, null, new long[0]);
+        boolean foreign = !pkgName.equals(pm.app.packageName);
+        java.util.List<android.content.pm.ProviderInfo> provs = foreign ? pm.providers(pm.pkg(pkgName)) : new ArrayList<>();
+        t.bindApplication(name, i, ProviderInfoList.fromList(provs), null, null, null, null, null, 0, false, false, false, false, new Configuration(Boot.config()), null, null, core, "unknown", null, null, new long[0]);
         new Handler().post(() -> { Providers.endThreadProviderList(null); r.ready(); });
-        Log.i("tinydroid", "process " + name + " (" + r.pid + ") begins");
-        synchronized (all) { while (all.size() <= n) all.add(null); all.set(n, r); all.notifyAll(); }
+        Log.i("tinydroid", "process " + name + " (" + pkgName + ", pid " + r.pid + ") begins");
+        synchronized (all) { while (all.size() <= n) all.add(null); all.set(n, r); next = null; nextPkg = null; all.notifyAll(); }
     }
     /** It has set what whoever begins sets for all. The app may have set that in another way: it gets it back when nobody else is about to do so. */
     private void ready() { synchronized (all) { if (ready) return; ready = true; if (--busy == 0) { back.run(); back = null; } } }
@@ -149,7 +165,7 @@ final class Realm {
     /** Nobody is in it any more. */
     private static void gone(int n) {
         Realm r;
-        synchronized (all) { r = n < all.size() ? all.get(n) : null; if (r == null) { next = null; all.notifyAll(); return; } r.over = true; }
+        synchronized (all) { r = n < all.size() ? all.get(n) : null; if (r == null) { next = null; nextPkg = null; all.notifyAll(); return; } r.over = true; }
         Log.i("tinydroid", "process " + r.name + " (" + r.pid + ") has ended");
         r.ready();
         ArrayList<Far> l = new ArrayList<>();
@@ -275,5 +291,5 @@ final class Realm {
     }
 
     /** For ActivityManager.getRunningAppProcesses */
-    ActivityManager.RunningAppProcessInfo info() { ActivityManager.RunningAppProcessInfo i = new ActivityManager.RunningAppProcessInfo(name, pid, new String[] { Pm.get().app.packageName }); i.uid = Pm.UID; i.importance = ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE; return i; }
+    ActivityManager.RunningAppProcessInfo info() { ActivityManager.RunningAppProcessInfo i = new ActivityManager.RunningAppProcessInfo(name, pid, new String[] { pkg }); i.uid = Pm.get().uidOf(pkg); i.importance = ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE; return i; }
 }

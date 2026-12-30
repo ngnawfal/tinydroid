@@ -24,7 +24,7 @@ public final class Apps {
         public String file, pkg, label, main, version;
         public int code, target, icon, theme;
         public long size, time;
-        public boolean home, system;
+        public boolean home, system, priv;
         /** Is its name in the language of the device? It may have been looked into when that was another one. */
         public boolean named;
         /** Memory in KiB the app used when it was last left, 0 if unknown. */
@@ -54,7 +54,24 @@ public final class Apps {
     /** APK files and folders of those that belong together, whether anything is known about them or not. */
     static List<File> files() {
         ArrayList<File> l = new ArrayList<>();
-        for (String d : new String[] { "/system/app", "/data/app" }) { File[] f = new File(d).listFiles(); if (f != null) for (File x : f) if (x.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".apk") || !x.getName().startsWith(".") && new File(x, "base.apk").exists()) l.add(x); }
+        for (String d : new String[] { "/system/priv-app", "/system/app", "/data/app" }) {
+            File[] f = new File(d).listFiles();
+            if (f == null) continue;
+            for (File x : f) {
+                String n = x.getName();
+                if (n.startsWith(".")) continue;
+                if (n.toLowerCase(java.util.Locale.ROOT).endsWith(".apk")) { l.add(x); continue; }
+                if (!x.isDirectory()) continue;
+                if (new File(x, "base.apk").exists()) { l.add(x); continue; }
+                // Standard Android /system/priv-app/<Name>/<Name>.apk layout
+                if (d.startsWith("/system/")) {
+                    File same = new File(x, n + ".apk");
+                    if (same.isFile()) { l.add(same); continue; }
+                    File[] sub = x.listFiles((dir, s) -> !s.startsWith(".") && s.toLowerCase(java.util.Locale.ROOT).endsWith(".apk"));
+                    if (sub != null && sub.length > 0) { Arrays.sort(sub); l.add(sub[0]); }
+                }
+            }
+        }
         return l;
     }
     /** Is this file there for this run only? */
@@ -70,7 +87,7 @@ public final class Apps {
             a.file = f.getPath(); a.pkg = s[1]; a.label = s[2]; a.main = s[3]; a.version = s[4];
             String[] n = s[5].split(" ");
             a.code = Integer.parseInt(n[0]); a.target = Integer.parseInt(n[1]); a.icon = Integer.parseInt(n[2]); a.theme = Integer.parseInt(n[3]); a.home = n[4].equals("1");
-            a.size = size; a.time = f.lastModified(); a.system = a.file.startsWith("/system/"); a.named = a.system || n.length > 5 && n[5].equals(tongues());
+            a.size = size; a.time = f.lastModified(); a.system = a.file.startsWith("/system/"); a.priv = a.file.startsWith("/system/priv-app/"); a.named = a.system || n.length > 5 && n[5].equals(tongues());
             return a;
         } catch (Exception e) { return null; }
     }
@@ -84,7 +101,18 @@ public final class Apps {
         if (n != null) for (String s : n) { String f = Bundles.IN + "/" + s; if (!s.startsWith(".") && Bundles.named(s) && !Bundles.tried.contains(f)) l.add(f.equals(Bundles.wanted) ? 0 : l.size(), f); }
         return l;
     }
-    static App find(String pkg) { for (App a : list()) if (a.pkg.equals(pkg)) return a; return null; }
+    /** Privileged system apps installed under /system/priv-app, parsed on demand if not indexed yet. */
+    static List<App> privApps() {
+        ArrayList<App> l = new ArrayList<>();
+        for (File f : files()) {
+            if (!f.getPath().startsWith("/system/priv-app/")) continue;
+            App a = load(f);
+            if (a == null && f.exists()) a = add(f.getPath());
+            if (a != null) l.add(a);
+        }
+        return l;
+    }
+    static App find(String pkg) { for (App a : list()) if (a.pkg.equals(pkg)) return a; for (App a : privApps()) if (a.pkg.equals(pkg)) return a; return null; }
 
     // ---- what apps take from each other ----
     static final class Door { App app; String name, label; }
@@ -217,7 +245,7 @@ public final class Apps {
             File f = new File(file);
             PackageParser.Package p = new PackageParser().parsePackage(f, 0);
             App a = new App();
-            a.file = file; a.main = ""; a.size = Bundles.size(file);
+            a.file = file; a.main = ""; a.size = Bundles.size(file); a.system = file.startsWith("/system/"); a.priv = file.startsWith("/system/priv-app/");
             // (before its name: should that be another language by then, the app is asked once more)
             String in = tongues();
             Bitmap b = face(a, p, file);
@@ -261,7 +289,7 @@ public final class Apps {
     static ActivityInfo info(App a) {
         ActivityInfo i = new ActivityInfo();
         ApplicationInfo p = i.applicationInfo = new ApplicationInfo();
-        p.packageName = i.packageName = a.pkg; p.uid = Pm.UID + 1; p.targetSdkVersion = a.target; p.icon = i.icon = a.icon; p.theme = a.theme; p.processName = i.processName = a.pkg; p.nonLocalizedLabel = i.nonLocalizedLabel = a.label; p.enabled = i.enabled = i.exported = true; p.flags = ApplicationInfo.FLAG_INSTALLED | (a.system ? ApplicationInfo.FLAG_SYSTEM : 0) | ApplicationInfo.FLAG_HAS_CODE; Pm.place(p, Bundles.base(a.file));
+        p.packageName = i.packageName = a.pkg; p.uid = Pm.get().uidOf(a.pkg); p.targetSdkVersion = a.target; p.icon = i.icon = a.icon; p.theme = a.theme; p.processName = i.processName = a.pkg; p.nonLocalizedLabel = i.nonLocalizedLabel = a.label; p.enabled = i.enabled = i.exported = true; p.flags = ApplicationInfo.FLAG_INSTALLED | (a.system ? ApplicationInfo.FLAG_SYSTEM : 0) | ApplicationInfo.FLAG_HAS_CODE; if (a.priv) p.privateFlags |= ApplicationInfo.PRIVATE_FLAG_PRIVILEGED; Pm.place(p, Bundles.base(a.file));
         i.name = a.main;
         return i;
     }
