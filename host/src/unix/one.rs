@@ -32,8 +32,8 @@ fn common() -> Option<bool> {
     if unsafe { libc::fstatfs(f.as_raw_fd(), &mut v) } != 0 || v.f_type != libc::PROC_SUPER_MAGIC { return Some(false); }
     let mut x: libc::statx = unsafe { std::mem::zeroed() };
     if unsafe { libc::statx(libc::AT_FDCWD, c"/dev/full".as_ptr(), 0, libc::STATX_MNT_ID, &mut x) } != 0 { return None; }
-    // (Linux before 5.8 does not say by which mount one gets there)
-    listed(&std::io::read_to_string(f).ok()?, (x.stx_mask & libc::STATX_MNT_ID != 0).then(|| x.stx_mnt_id.to_string()).as_deref(), &format!("{}:{}", x.stx_dev_major, x.stx_dev_minor))
+    // (Linux before 5.8 does not say by which mount one gets there; qemu-user may leave stx_mnt_id zeroed)
+    listed(&std::io::read_to_string(f).ok()?, (x.stx_mask & libc::STATX_MNT_ID != 0 && x.stx_mnt_id != 0).then(|| x.stx_mnt_id.to_string()).as_deref(), &format!("{}:{}", x.stx_dev_major, x.stx_dev_minor))
 }
 /// What does the list of mounts say to that? `by`: the number of the mount by which one gets there. Without it the longest place counts, and of several the last one, which covers the others.
 /// `d`: the file system in which the node lies.
